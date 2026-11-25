@@ -1,0 +1,12 @@
+sessions/
+reports/
+ghosts/
+*.jsonl
+records.json
+routes.json
+cars.json
+tracks.json
+profile.json
+__pycache__/
+*.lock
+_hud_view*.png
