@@ -1,0 +1,7 @@
+matplotlib
+numpy
+pillow
+reportlab
+pypdf
+opencv-python
+requests
