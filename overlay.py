@@ -391,6 +391,8 @@ class Overlay:
         self.mcv.bind("<B1-Motion>", self._map_drag)
         self._mdx = self._mdy = 0
         self._map_scale = None        # (minx, minz, scale) для текущего маршрута
+        self._live_pts = None         # линия карты из текущего круга (фолбэк)
+        self._live_pts_lap = None
 
     # ---------- Windows-специфика: layered / click-through ----------
 
@@ -547,15 +549,40 @@ class Overlay:
         except (OSError, json.JSONDecodeError):
             pass
 
+    def _map_pts(self, ref):
+        """Координаты для карты: из эталона, а если их нет — строим линию
+        из GPS-точек текущего круга (карта живёт даже на новых трассах)."""
+        if ref and ref.get("pts"):
+            return ref["pts"]
+        with self.tel.lock:
+            lap_no = self.tel.lap_no
+            frames = list(self.tel.frames_all)
+        if lap_no is None:
+            return None
+        if self._live_pts_lap == lap_no and self._live_pts:
+            return self._live_pts
+        cur = [f for f in frames if f.get("lap") == lap_no and f.get("pos")]
+        if len(cur) < 200:
+            return None
+        pts, d = [], 0.0
+        for i, f in enumerate(cur):
+            if i:
+                a, b = cur[i - 1]["pos"], f["pos"]
+                step = math.hypot(b[0] - a[0], b[2] - a[2])
+                d += step if step < 100 else 0.0
+            pts.append([d, f["pos"][0], f["pos"][2]])
+        self._live_pts, self._live_pts_lap = pts, lap_no
+        return pts
+
     def _draw_map(self):
         """Мини-карта: линия маршрута, сектора (цвет — как идёт круг),
         точка машины и призрак."""
         with self.tel.lock:
             f, ref, ls = self.tel.frame, self.tel.ghost_ref, self.tel.lap_start
         self.mcv.delete("all")
-        if not ref or not ref.get("pts"):
+        pts = self._map_pts(ref)
+        if not pts:
             return
-        pts = ref["pts"]
         xs = [p[1] for p in pts]
         zs = [p[2] for p in pts]
         minx, maxx = min(xs), max(xs)
@@ -571,7 +598,7 @@ class Overlay:
         # секторная раскраска: каждый десятый маршрута своим цветом
         n = self.N_SECTORS
         k, sd = self.tel.sector_state(n)
-        lap_dist = ref["lap_dist"]
+        lap_dist = ref["lap_dist"] if ref else pts[-1][0]
         prev_lost_base = 0.0
         sec_colors = []
         for i in range(n):
@@ -588,7 +615,7 @@ class Overlay:
             x1, y1 = xy(pts[i + 1])
             self.mcv.create_line(x0, y0, x1, y1, fill=sec_colors[sec], width=3)
         # точка призрака: где эталон был на текущей секунде круга
-        if f and ls:
+        if f and ls and ref:
             t = self.tel._elapsed(f, ls)
             if 0 < t < ref["lap_time"]:
                 import bisect as _bs
@@ -599,7 +626,10 @@ class Overlay:
                 self.mcv.create_oval(gx - 3, gy - 3, gx + 3, gy + 3,
                                      fill="", outline=FG, width=1)
             # точка машины
-            d = self.tel._live_dist(f, ref, ls)
+            if ref:
+                d = self.tel._live_dist(f, ref, ls)
+            else:
+                d = self._live_pts[-1][0] if self._live_pts else 0.0
             if 0 <= d <= lap_dist:
                 cp = min(pts, key=lambda p: abs(p[0] - d))
                 cx_, cy_ = xy(cp)

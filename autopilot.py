@@ -331,7 +331,7 @@ class Autopilot:
                 w = losses[0]
                 dv = w["v_min_ref"] - w["v_min"]
                 where = f"участок {w['d_start']:.0f}–{w['d_end']:.0f} м"
-                if dv > 3:
+                if 3 < dv < 60:
                     tip = (f"{where}: эталон держит минимум на {dv:.0f} км/ч "
                            f"быстрее — позже тормози / раньше открывайся "
                            f"(−{w['lost']:.2f} с)")

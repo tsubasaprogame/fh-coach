@@ -61,6 +61,14 @@ def save_ghost(name: str, car: dict, lap_frames, track_name: str | None = None,
         # dist у Forza — не метры (свой масштаб), поэтому время храним явно
         "ref": pts,
     }
+    # координаты трассы — для мини-карты оверлея и привязки к позиции
+    try:
+        import routelib
+        tpts = routelib._points(lap_frames)
+        if tpts:
+            ghost["pts"] = tpts
+    except Exception:
+        pass
     os.makedirs(GHOST_DIR, exist_ok=True)
     path = os.path.join(GHOST_DIR, _slug(name) + ".json")
     with open(path, "w", encoding="utf-8") as f:
@@ -137,4 +145,5 @@ def ghost_reference(ghost: dict) -> dict:
         if lt and t[-1] > 0:                  # dist-единицы игры ≠ метры
             k = lt / t[-1]
             t = [x * k for x in t]
-    return {"d": d, "t": t, "v": v, "lap_dist": d[-1], "lap_time": t[-1]}
+    return {"d": d, "t": t, "v": v, "lap_dist": d[-1], "lap_time": t[-1],
+            "pts": ghost.get("pts")}
