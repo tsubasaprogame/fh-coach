@@ -81,6 +81,10 @@ class Autopilot:
         self._proc_lock = threading.Lock()
         # ручная метка режима: онлайн/райвалс по телеметрии не различить
         self.mode_tag = None  # None = авто (гонка/свободная езда)
+        # авто-завершение по паузе: гоночные часы замерли — гонка кончилась
+        self._rt_last = None
+        self._rt_at = time.time()
+    PAUSE_STOP = 60.0     # секунд паузы = конец сессии
 
     _MODE_KEYS = {b"o": "онлайн", b"r": "райвалс", b"f": "свободная езда", b"a": None}
 
@@ -140,9 +144,19 @@ class Autopilot:
                             print("[autopilot] пошла телеметрия — записываю сессию…")
                         self.frames.append(frame)
                         self.last_pkt = now
+                        rt = frame.get("race_time")
+                        if rt is not None and rt != self._rt_last:
+                            self._rt_last = rt
+                            self._rt_at = now
                 # конец сессии по тишине
                 if self.frames and self.last_pkt and now - self.last_pkt > IDLE_STOP:
                     self._finish_session()
+                # конец сессии по долгой паузе: кадры идут, часы стоят
+                elif self.frames and self._rt_last is not None \
+                        and now - self._rt_at > self.PAUSE_STOP:
+                    print("[autopilot] пауза больше минуты — завершаю сессию.")
+                    self._finish_session()
+                    self._rt_last = None
         except KeyboardInterrupt:
             print("\n[autopilot] остановка…")
             if self.frames:
@@ -309,6 +323,30 @@ class Autopilot:
         ref = ghost_reference(ghost) if ghost else build_reference(best_lap)
         sectors = micro_sectors(ref, best_lap)
         losses = top_losses(sectors)
+        # главная подсказка для оверлея: ОДНА мысль на следующий заезд —
+        # худший участок и что там делать по эталону
+        try:
+            tip = None
+            if losses:
+                w = losses[0]
+                dv = w["v_min_ref"] - w["v_min"]
+                where = f"участок {w['d_start']:.0f}–{w['d_end']:.0f} м"
+                if dv > 3:
+                    tip = (f"{where}: эталон держит минимум на {dv:.0f} км/ч "
+                           f"быстрее — позже тормози / раньше открывайся "
+                           f"(−{w['lost']:.2f} с)")
+                else:
+                    tip = f"{where}: теряешь {w['lost']:.2f} с — главный резерв круга"
+            elif sectors[-1]["delta"] < 0:
+                tip = "темп лучше эталона — держи то же торможение и апексы"
+            if tip:
+                with open(os.path.join(HERE, "overlay_tip.json"), "w",
+                          encoding="utf-8") as fh:
+                    json.dump({"text": tip, "track": track_name,
+                               "ts": time.time()}, fh, ensure_ascii=False)
+                print(f"[autopilot] подсказка в оверлей: {tip}")
+        except Exception:
+            pass
         # конкретные подсказки из сравнения с эталоном
         try:
             from coachtips import reference_tips

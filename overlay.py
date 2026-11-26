@@ -9,6 +9,7 @@
 после первого круга; можно задать явно: --ghost файл.json.
 
 Горячие клавиши (работают даже когда игра в фокусе):
+    F8  — компактный режим (только дельта и сектора)
     F9  — клик-сквозь вкл/выкл (клики проходят в игру)
     F10 — спрятать/показать
     Перетаскивание — мышью за цифры (когда клик-сквозь выключен).
@@ -26,7 +27,7 @@ import tkinter as tk
 import routelib
 import carlib
 from games import PARSERS
-from delta import time_at
+from delta import time_at, brake_markers
 from ghostlib import match_ghost, ghost_reference
 from analyzer import clean_rewinds
 from carlib import CLASSES
@@ -36,11 +37,24 @@ FG = "#f2f4f8"
 DIM = "#9aa1ad"
 GREEN = "#2ee06c"
 RED = "#ff4757"
+PURPLE = "#c26bff"        # лучший сектор сессии — как в F1
 
 GWL_EXSTYLE = -20
 WS_EX_LAYERED = 0x80000
 WS_EX_TRANSPARENT = 0x20
-VK_F9, VK_F10 = 0x78, 0x79
+VK_F8, VK_F9, VK_F10 = 0x77, 0x78, 0x79
+
+
+def _beep(*notes):
+    """Звук не в UI-потоке — иначе оверлей фризит на время бипа."""
+    def job():
+        try:
+            import winsound
+            for f, ms in notes:
+                winsound.Beep(f, ms)
+        except Exception:
+            pass
+    threading.Thread(target=job, daemon=True).start()
 
 
 class Telemetry:
@@ -297,7 +311,7 @@ class Telemetry:
 
 
 class Overlay:
-    W, H = 300, 142
+    W, H = 300, 196
     N_SECTORS = 10
     RECORDS = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                            "records.json")
@@ -308,11 +322,22 @@ class Overlay:
         self.ghost_file = ghost_file
         self.click_through = False
         self.visible = True
+        self.compact = False            # F8 — только дельта и сектора
         self._hidden_auto = False     # авто-скрытие вне Forza
-        self._f9_was = self._f10_was = False
+        self._f8_was = self._f9_was = self._f10_was = False
         self._records = {}            # трасса -> класс -> рекорд (leaderboard)
         self._records_mtime = 0.0
         self._sector_shown = (0, 0.0, 0.0)   # (№, ±, когда) для F1-подписи
+        self._sector_best = {}        # № сектора -> лучший ± сессии (фиолетовый)
+        self._delta_sm = None         # сглаженная дельта (EMA)
+        self._brakes = []             # точки торможения эталона (кэш)
+        self._brakes_ref = None       # для какого референса посчитаны
+        self._tip = None              # главная подсказка от автопилота
+        self._tip_mtime = 0.0
+        self._lap_seen = None         # последний № круга (для показа подсказки)
+        self._tip_until = 0.0
+        self.TIP_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                     "overlay_tip.json")
 
         self.root = tk.Tk()
         self.root.title("FH Coach")
@@ -351,6 +376,22 @@ class Overlay:
         self._lights_pos = (int(cx - dw / 2), int(cy - r - self.DOT - 26))
         self._rpm_sm = None           # сглаженные обороты огней
 
+        # мини-карта трассы: линия маршрута, сектора, машина и призрак
+        self.MAP_W, self.MAP_H = 190, 150
+        self.mapwin = tk.Toplevel(self.root)
+        self.mapwin.overrideredirect(True)
+        self.mapwin.attributes("-topmost", True)
+        self.mapwin.attributes("-alpha", 0.92)
+        self.mapwin.attributes("-transparentcolor", CHROMA)
+        self.mapwin.geometry(f"{self.MAP_W}x{self.MAP_H}+{sw - self.MAP_W - 20}+60")
+        self.mcv = tk.Canvas(self.mapwin, width=self.MAP_W, height=self.MAP_H,
+                             bg=CHROMA, highlightthickness=0, bd=0)
+        self.mcv.pack()
+        self.mcv.bind("<Button-1>", self._map_drag_start)
+        self.mcv.bind("<B1-Motion>", self._map_drag)
+        self._mdx = self._mdy = 0
+        self._map_scale = None        # (minx, minz, scale) для текущего маршрута
+
     # ---------- Windows-специфика: layered / click-through ----------
 
     def _hwnd(self):
@@ -381,20 +422,38 @@ class Overlay:
                                             ds | WS_EX_LAYERED | WS_EX_TRANSPARENT)
         except Exception:
             pass
+        # мини-карта — тот же режим клик-сквозь, что у главного окна
+        try:
+            mhwnd = self._user32.GetParent(self.mapwin.winfo_id())
+            if mhwnd:
+                ms = self._user32.GetWindowLongW(mhwnd, GWL_EXSTYLE)
+                ms |= WS_EX_LAYERED
+                ms = (ms | WS_EX_TRANSPARENT) if self.click_through \
+                    else (ms & ~WS_EX_TRANSPARENT)
+                self._user32.SetWindowLongW(mhwnd, GWL_EXSTYLE, ms)
+        except Exception:
+            pass
 
     def _poll_hotkeys(self):
-        """Глобальные F9/F10 через GetAsyncKeyState — работают из игры."""
+        """Глобальные F8/F9/F10 через GetAsyncKeyState — работают из игры."""
         if not self._user32:
             return
+        f8 = bool(self._user32.GetAsyncKeyState(VK_F8) & 0x8000)
         f9 = bool(self._user32.GetAsyncKeyState(VK_F9) & 0x8000)
         f10 = bool(self._user32.GetAsyncKeyState(VK_F10) & 0x8000)
+        if f8 and not self._f8_was:
+            self.compact = not self.compact
+            h = 64 if self.compact else self.H
+            self.root.geometry(f"{self.W}x{h}")
+            self.cv.config(height=h)
         if f9 and not self._f9_was:
             self.click_through = not self.click_through
             self._apply_exstyle()
         if f10 and not self._f10_was:
             self.visible = not self.visible
             self.root.attributes("-alpha", 0.95 if self.visible else 0.0)
-        self._f9_was, self._f10_was = f9, f10
+            self.mapwin.attributes("-alpha", 0.92 if self.visible else 0.0)
+        self._f8_was, self._f9_was, self._f10_was = f8, f9, f10
 
     # ---------- перетаскивание ----------
 
@@ -404,6 +463,13 @@ class Overlay:
     def _drag(self, e):
         self.root.geometry(f"+{self.root.winfo_x() + e.x - self._dx}"
                            f"+{self.root.winfo_y() + e.y - self._dy}")
+
+    def _map_drag_start(self, e):
+        self._mdx, self._mdy = e.x, e.y
+
+    def _map_drag(self, e):
+        self.mapwin.geometry(f"+{self.mapwin.winfo_x() + e.x - self._mdx}"
+                             f"+{self.mapwin.winfo_y() + e.y - self._mdy}")
 
     # ---------- цикл ----------
 
@@ -415,6 +481,7 @@ class Overlay:
     def _tick(self):
         self._poll_hotkeys()
         self._load_records()
+        self._load_tip()
         self.tel.maybe_match_ghost(self.ghost_file)
         self.tel.maybe_rescue_sprint()
         f = self.tel.frame
@@ -425,17 +492,32 @@ class Overlay:
         if stale_long and not self._hidden_auto:
             self._hidden_auto = True
             self.root.withdraw()
+            self.mapwin.withdraw()
         elif not stale_long and self._hidden_auto:
             self._hidden_auto = False
             self.root.deiconify()
+            if not self.compact:
+                self.mapwin.deiconify()
         if self._hidden_auto:
             self.root.after(500, self._tick)
             return
+        # новый круг — показываем главную подсказку несколько секунд
+        if f and f.get("lap") != self._lap_seen:
+            self._lap_seen = f.get("lap")
+            self._sector_best = {}      # фиолетовые сектора — в рамках круга? нет, сессии
+            if self._tip:
+                self._tip_until = time.time() + 8.0
         self.cv.delete("all")
         if not fresh:
             self._outlined(self.W / 2, 52, "…", DIM, 30)
+            self.mcv.delete("all")
         else:
             self._draw()
+            if self.compact or not self.visible:
+                self.mapwin.withdraw()
+            else:
+                self.mapwin.deiconify()
+                self._draw_map()
         self.root.after(33, self._tick)   # ~30 FPS — кружок движется плавно
 
     # ---------- отрисовка ----------
@@ -448,6 +530,81 @@ class Overlay:
                                 font=("Segoe UI", size, weight))
         self.cv.create_text(x, y, text=text, fill=color,
                             font=("Segoe UI", size, weight))
+
+    def _load_tip(self):
+        """Главная подсказка от автопилота (overlay_tip.json) — перечитываем
+        при обновлении файла."""
+        try:
+            mt = os.path.getmtime(self.TIP_FILE)
+        except OSError:
+            return
+        if mt == self._tip_mtime:
+            return
+        try:
+            with open(self.TIP_FILE, encoding="utf-8") as f:
+                self._tip = json.load(f)
+            self._tip_mtime = mt
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    def _draw_map(self):
+        """Мини-карта: линия маршрута, сектора (цвет — как идёт круг),
+        точка машины и призрак."""
+        with self.tel.lock:
+            f, ref, ls = self.tel.frame, self.tel.ghost_ref, self.tel.lap_start
+        self.mcv.delete("all")
+        if not ref or not ref.get("pts"):
+            return
+        pts = ref["pts"]
+        xs = [p[1] for p in pts]
+        zs = [p[2] for p in pts]
+        minx, maxx = min(xs), max(xs)
+        minz, maxz = min(zs), max(zs)
+        pad = 12
+        sc = min((self.MAP_W - 2 * pad) / max(1.0, maxx - minx),
+                 (self.MAP_H - 2 * pad) / max(1.0, maxz - minz))
+
+        def xy(p):
+            return (pad + (p[1] - minx) * sc,
+                    self.MAP_H - pad - (p[2] - minz) * sc)
+
+        # секторная раскраска: каждый десятый маршрута своим цветом
+        n = self.N_SECTORS
+        k, sd = self.tel.sector_state(n)
+        lap_dist = ref["lap_dist"]
+        prev_lost_base = 0.0
+        sec_colors = []
+        for i in range(n):
+            if i < len(sd):
+                lost = sd[i] - prev_lost_base if i > 0 else sd[i]
+                prev_lost_base = sd[i]
+                sec_colors.append(GREEN if lost < 0 else
+                                  (RED if lost > 0.02 else "#c9cf2e"))
+            else:
+                sec_colors.append("#4a505e")
+        for i in range(len(pts) - 1):
+            sec = min(n - 1, int(pts[i][0] / (lap_dist / n)))
+            x0, y0 = xy(pts[i])
+            x1, y1 = xy(pts[i + 1])
+            self.mcv.create_line(x0, y0, x1, y1, fill=sec_colors[sec], width=3)
+        # точка призрака: где эталон был на текущей секунде круга
+        if f and ls:
+            t = self.tel._elapsed(f, ls)
+            if 0 < t < ref["lap_time"]:
+                import bisect as _bs
+                gi = _bs.bisect_left(ref["t"], t)
+                gd = ref["d"][min(gi, len(ref["d"]) - 1)]
+                gp = min(pts, key=lambda p: abs(p[0] - gd))
+                gx, gy = xy(gp)
+                self.mcv.create_oval(gx - 3, gy - 3, gx + 3, gy + 3,
+                                     fill="", outline=FG, width=1)
+            # точка машины
+            d = self.tel._live_dist(f, ref, ls)
+            if 0 <= d <= lap_dist:
+                cp = min(pts, key=lambda p: abs(p[0] - d))
+                cx_, cy_ = xy(cp)
+                self.mcv.create_oval(cx_ - 4, cy_ - 4, cx_ + 4, cy_ + 4,
+                                     fill="#ffffff", outline="#000000")
 
     def _draw_sectors(self):
         """Полоса секторов сверху: серые — впереди, зелёные — выиграл у эталона,
@@ -466,16 +623,29 @@ class Overlay:
                 lost = sd[i] - prev if i > 0 else sd[i]
                 prev = sd[i]
                 per_sector.append(lost)
-                color = GREEN if lost < 0 else (RED if lost > 0.02 else "#c9cf2e")
+                # фиолетовый — лучший заход на этот сектор за сессию (как в F1)
+                best = self._sector_best.get(i)
+                if best is None or lost < best:
+                    self._sector_best[i] = lost
+                    color = PURPLE
+                else:
+                    color = GREEN if lost < 0 else (RED if lost > 0.02 else "#c9cf2e")
             else:
                 color = "#3a3f4a"   # сектор ещё впереди
             outline = "#ffffff" if i == k else ""
             width = 2 if i == k else 0
             self.cv.create_rectangle(x0 + 1, y0, x0 + w - 1, y0 + h,
                                      fill=color, outline=outline, width=width)
-        # запоминаем свежий сектор — показываем его ± несколько секунд
+        # новый сектор — звук и F1-подпись на пару секунд
         if len(per_sector) > self._sector_shown[0]:
-            self._sector_shown = (len(per_sector), per_sector[-1], time.time())
+            last = per_sector[-1]
+            self._sector_shown = (len(per_sector), last, time.time())
+            if self._sector_best.get(len(per_sector) - 1) == last and last < 0:
+                _beep((1568, 90), (2093, 120))     # фиолетовый сектор
+            elif last < 0:
+                _beep((1320, 80))                  # выиграл у эталона
+            elif last > 0.05:
+                _beep((440, 110))                  # проиграл
         cnt, last, at = self._sector_shown
         if cnt and time.time() - at < 4.0:
             c = GREEN if last < 0 else RED
@@ -596,6 +766,34 @@ class Overlay:
         else:
             self.dot.deiconify()
 
+    def _brake_radar(self):
+        """Радар торможения: за 250 м до эталонной точки — полоска с
+        оставшимся расстоянием. Точки — из референса призрака."""
+        with self.tel.lock:
+            f, ref, ls = self.tel.frame, self.tel.ghost_ref, self.tel.lap_start
+        if not f or not ref or not ls:
+            return
+        if self._brakes_ref is not ref:
+            self._brakes = brake_markers(ref)
+            self._brakes_ref = ref
+        if not self._brakes:
+            return
+        d = self.tel._live_dist(f, ref, ls)
+        nxt = next((b for b in self._brakes if b > d + 5), None)
+        if nxt is None or nxt - d > 250:
+            return
+        left = nxt - d
+        txt = f"торможение через {left:.0f} м"
+        color = RED if left < 60 else FG
+        self._outlined(self.W / 2, 138, txt, color, 10, weight="normal")
+        # полоска: заполнение убывает по мере приближения
+        frac = max(0.0, min(1.0, left / 250.0))
+        w = 120
+        x0 = self.W / 2 - w / 2
+        self.cv.create_rectangle(x0, 146, x0 + w, 150, outline=DIM)
+        self.cv.create_rectangle(x0, 146, x0 + w * frac, 150,
+                                 fill=color, outline="")
+
     def _draw(self):
         self._draw_sectors()
         if self.tel.paused():
@@ -605,7 +803,12 @@ class Overlay:
             if self.click_through:
                 self._outlined(14, 30, "🔒", DIM, 10, weight="normal")
             return
-        d = self.tel.live_delta()
+        d_raw = self.tel.live_delta()
+        # сглаживание дельты (EMA) — цифра не дёргается на кочках
+        if d_raw is not None:
+            self._delta_sm = d_raw if self._delta_sm is None \
+                else self._delta_sm + (d_raw - self._delta_sm) * 0.3
+        d = self._delta_sm
         if d is None:
             if self.tel.ghost_tried:
                 # новая трасса: призрака ещё нет, но заезд ПИШЕТСЯ —
@@ -621,9 +824,10 @@ class Overlay:
                     self._outlined(self.W / 2, 84,
                                    f"{dist / 1000:.1f} км · {mm}:{ss:02d}",
                                    FG, 20)
-                    self._outlined(self.W / 2, 116,
-                                   "эталон появится после финиша",
-                                   DIM, 10, weight="normal")
+                    if not self.compact:
+                        self._outlined(self.W / 2, 116,
+                                       "эталон появится после финиша",
+                                       DIM, 10, weight="normal")
                 else:
                     self._outlined(self.W / 2, 56, "нет призрака", DIM, 24)
             else:
@@ -632,12 +836,25 @@ class Overlay:
             faster = d < 0
             txt = f"{'+' if d >= 0 else '−'}{abs(d):.3f}"
             self._outlined(self.W / 2, 56, txt, GREEN if faster else RED, 34)
-            self._outlined(self.W / 2, 96,
-                           "быстрее эталона" if faster else "медленнее эталона",
-                           GREEN if faster else RED, 10, weight="normal")
-            pos = self._class_position(d)
-            if pos:
-                self._outlined(self.W / 2, 122, pos, FG, 11, weight="normal")
+            if self.compact:
+                pos = self._class_position(d)
+                if pos:
+                    self._outlined(self.W / 2, 84, pos, FG, 9, weight="normal")
+            else:
+                self._outlined(self.W / 2, 96,
+                               "быстрее эталона" if faster else "медленнее эталона",
+                               GREEN if faster else RED, 10, weight="normal")
+                pos = self._class_position(d)
+                if pos:
+                    self._outlined(self.W / 2, 122, pos, FG, 11, weight="normal")
+                self._brake_radar()
+        # главная подсказка от автопилота: первые секунды нового круга
+        if not self.compact and self._tip and time.time() < self._tip_until:
+            t = self._tip.get("text", "") if isinstance(self._tip, dict) \
+                else str(self._tip)
+            if t:
+                self._outlined(self.W / 2, 160, "💡 " + t, "#ffd166", 10,
+                               weight="normal")
         if self.click_through:
             self._outlined(14, 30, "🔒", DIM, 10, weight="normal")
 
