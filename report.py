@@ -125,7 +125,7 @@ def render(log_path: str, out_path: str, device: str | None = None, mode: str | 
         all_f = [f for l in laps_frames for f in l]
         sq = shiftlib.shift_quality(
             all_f, shift_rpm=car_prof.get("shift_rpm"),
-            rpm_max=(car_prof.get("rpm_max") or 0))
+            rpm_max=(car_prof.get("rpm_max") or 0), car_rec=car_prof)
         if sq["n"]:
             icon = {"green": "🟢", "yellow": "🟡", "red": "🔴", "early": "⚪"}
             rows = "".join(
@@ -140,6 +140,25 @@ def render(log_path: str, out_path: str, device: str | None = None, mode: str | 
                 f"🔴 {sq['by']['red']} · ⚪ рано {sq['by']['early']})</p>"
                 f"<table><tr><th>Переключение</th><th>Обороты</th>"
                 f"<th>Точка</th><th>Оценка</th></tr>{rows}</table>")
+            # явные советы по переключениям: перекрут и ранние апшифты
+            seen_g = set()
+            for e in sq["events"]:
+                if e["gear"] in seen_g or e["cls"] == "green":
+                    continue
+                seen_g.add(e["gear"])
+                if e["cls"] == "red":
+                    tips.append(f"Переключение {e['gear']}→{e['gear'] + 1}: "
+                                f"ты крутишь до {e['rpm']} — мощность там уже "
+                                f"падает. Переключайся на <b>{e['tgt']}</b> "
+                                f"об/мин, не дожидаясь отсечки.")
+                elif e["cls"] == "early":
+                    tips.append(f"Переключение {e['gear']}→{e['gear'] + 1}: "
+                                f"слишком рано ({e['rpm']} против {e['tgt']}) — "
+                                f"на следующей передаче попадаешь ниже пика "
+                                f"момента и теряешь разгон.")
+                elif e["cls"] == "yellow" and e["tgt"] > 0:
+                    tips.append(f"Переключение {e['gear']}→{e['gear'] + 1}: "
+                                f"чуть раньше идеала ({e['rpm']} / {e['tgt']}).")
         ref_lap = laps_frames[best_idx]
         last_lap = laps_frames[-1]
         cg = shiftlib.corner_gears(ref_lap, last_lap)
@@ -160,6 +179,16 @@ def render(log_path: str, out_path: str, device: str | None = None, mode: str | 
                 f"<table><tr><th>Поворот</th><th>Точка</th>"
                 f"<th>Передача (эталон)</th><th>V апекса (эталон)</th>"
                 f"<th>Твоя передача</th><th>Твоя V</th></tr>{rows}</table>")
+            # советы по передачам ДО поворота: худшие расхождения с эталоном
+            mism = [c for c in cg if c["mismatch"] and c["ref_gear"]
+                    and c["gear"] and 1 <= c["ref_gear"] <= 10]
+            mism.sort(key=lambda c: c["speed"] - c["ref_speed"])
+            for c in mism[:4]:
+                tips.append(f"Поворот {c['n']} ({c['dist']} м): входи на "
+                            f"<b>{c['ref_gear']}-й</b> (сейчас {c['gear']}-я). "
+                            f"Эталон проходит апекс на {c['ref_speed']} км/ч "
+                            f"против твоих {c['speed']} — правильная передача "
+                            f"до поворота важнее позднего апшифта на выходе.")
     except Exception:
         pass
 

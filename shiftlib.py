@@ -34,6 +34,7 @@ def power_curves(frames_iter):
     """Передача -> обороты -> макс. мощность (верхняя огибающая)."""
     curve = defaultdict(dict)
     ratios = defaultdict(list)   # пара передач -> отношения оборотов
+    rps = defaultdict(list)      # передача -> rpm/скорость (стеди-стейт)
     prev = None
     for frames in frames_iter:
         for f in frames:
@@ -41,6 +42,11 @@ def power_curves(frames_iter):
             pw = f.get("power_w")
             if not g or not rpm or g == 11:
                 continue                  # 11 — «межпередачье» в FH6
+            v = f.get("speed_ms") or 0
+            if v > 5.0 and (f.get("accel") or 0) > 0.5:
+                # rpm/v на передаче — отношение пары передач без
+                # необходимости ловить момент апшифта
+                rps[g].append(rpm / v)
             if prev and g == prev[0] + 1 and rpm < prev[1]:
                 r = rpm / prev[1]
                 if 0.4 < r < 0.95:
@@ -50,7 +56,44 @@ def power_curves(frames_iter):
                 if pw > curve[g].get(b, (0, 0))[0]:
                     curve[g][b] = (pw, rpm)
             prev = (g, rpm)
+    # дополняем отношения пар из rpm/v: медиана по каждой передаче
+    rs = {}
+    for g, vals in rps.items():
+        if len(vals) >= 20:
+            vals.sort()
+            rs[g] = vals[len(vals) // 2]
+    for g in rs:
+        if g + 1 in rs and rs[g] > 0:
+            r = rs[g + 1] / rs[g]
+            if 0.4 < r < 0.95:
+                ratios[g].append(r)
     return curve, ratios
+
+
+def power_peak_rpm(frames_iter) -> int | None:
+    """Обороты пика мощности по огибающей ВСЕХ передач. Не «95% отсечки»:
+    у старых моторов (Hemi и т.п.) пик сильно ниже максимальных оборотов."""
+    curve, _ = power_curves(frames_iter)
+    best_pw, best_rpm = 0.0, None
+    for g, bins in curve.items():
+        if g < 1 or g > 10:
+            continue
+        for b, (pw, rpm) in bins.items():
+            if pw > best_pw:
+                best_pw, best_rpm = pw, rpm
+    return int(round(best_rpm / 50.0) * 50) if best_rpm else None
+
+
+def shift_target(car_rec: dict, gear: int, rpm_max: float) -> float:
+    """Точка переключения: выученная на передачу -> пик мощности машины ->
+    92% макс. оборотов (не 95%: у низкооборотных моторов 95% уже за пиком)."""
+    rec = car_rec or {}
+    tgt = (rec.get("shift_rpm") or {}).get(str(gear))
+    if tgt:
+        return float(tgt)
+    if rec.get("power_peak_rpm"):
+        return float(rec["power_peak_rpm"])
+    return 0.92 * rpm_max
 
 
 def optimal_shifts(ordinal: int) -> dict:
@@ -102,6 +145,7 @@ def gear_vmax(frames_iter):
 def learn(ordinal: int, verbose: bool = False) -> dict:
     shifts = optimal_shifts(ordinal)
     vmax, rpm_max = gear_vmax(_sessions_frames(ordinal))
+    peak = power_peak_rpm(_sessions_frames(ordinal))
     fields = {}
     if shifts:
         fields["shift_rpm"] = shifts
@@ -109,12 +153,16 @@ def learn(ordinal: int, verbose: bool = False) -> dict:
         fields["gear_vmax"] = {str(g): round(v, 2) for g, v in sorted(vmax.items())}
     if rpm_max:
         fields["rpm_max"] = round(rpm_max, 0)
+    if peak:
+        fields["power_peak_rpm"] = peak
     if fields:
         carlib.update(ordinal, **fields)
     if verbose:
         name = carlib.display_name(carlib.get(ordinal))
+        extra = f" · пик мощности {peak} об/мин" if peak else ""
         print(f"{name}: " + (", ".join(f"{g}→{g+1} @ {r}" for g, r in
-                                       sorted(shifts.items())) or "нет данных"))
+                                       sorted(shifts.items())) or "нет данных")
+              + extra)
     return shifts
 
 
@@ -133,12 +181,17 @@ def learn_all():
 
 
 def shift_quality(frames: list[dict], shift_rpm: dict | None = None,
-                  rpm_max: float = 0.0) -> dict:
+                  rpm_max: float = 0.0, car_rec: dict | None = None) -> dict:
     """Качество апшифтов заезда: обороты в момент переключения против точки.
     Возвращает сводку и разбор каждого переключения."""
     shift_rpm = {int(k): v for k, v in (shift_rpm or {}).items()}
     if not rpm_max:
         rpm_max = max((f.get("rpm") or 0) for f in frames)
+    rec = dict(car_rec or {})
+    if shift_rpm:
+        rec["shift_rpm"] = {str(k): v for k, v in shift_rpm.items()}
+    if not rec.get("power_peak_rpm") and rpm_max:
+        rec.setdefault("rpm_max", rpm_max)
     events, g_prev, rpm_in_gear = [], None, 0.0
     for f in frames:
         g, rpm = f.get("gear"), f.get("rpm") or 0
@@ -146,7 +199,7 @@ def shift_quality(frames: list[dict], shift_rpm: dict | None = None,
             continue                      # нейтраль/«межпередачье» FH6
         if g_prev is not None and g == g_prev + 1 and g_prev <= 9 \
                 and rpm_in_gear > 3000:
-            tgt = shift_rpm.get(g_prev) or 0.95 * rpm_max
+            tgt = shift_target(rec, g_prev, rpm_max)
             ratio = rpm_in_gear / tgt
             cls = ("green" if 0.97 <= ratio <= 1.01 else
                    "yellow" if 0.90 <= ratio < 0.97 else

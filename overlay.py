@@ -738,8 +738,8 @@ class Overlay:
             if g and 1 <= g <= 10 and f["speed_ms"] > 1.0 \
                     and not self.tel.paused():
                 hide = False
-                tgt = (rec.get("shift_rpm") or {}).get(str(g))
-                tgt = tgt or 0.95 * f["rpm_max"]
+                import shiftlib
+                tgt = shiftlib.shift_target(rec, g, f["rpm_max"])
                 sm = self._rpm_sm
                 sm = f["rpm"] if sm is None else sm + (f["rpm"] - sm) * 0.25
                 self._rpm_sm = sm
