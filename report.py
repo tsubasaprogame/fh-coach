@@ -196,6 +196,20 @@ def render(log_path: str, out_path: str, device: str | None = None, mode: str | 
         if best:
             cons_html += f"<p>Ближайшая цель: <b>{best:.3f} с</b> — повторяемый лучший круг, затем минус 0.5–1 с за счёт выходов из поворотов.</p>"
 
+    # потенциальное время: сборка ЛУЧШИХ микросекторов из всех чистых кругов
+    try:
+        from delta import potential_time
+        clean_i = [i for i in range(len(laps_frames))
+                   if not dirty[i]["dirty"] and not truncated[i]] or whole_i
+        pot = potential_time([laps_frames[i] for i in clean_i])
+        if pot and cons:
+            gain = cons["best"] - pot["time"]
+            cons_html += (f"<p>💎 Потенциальное время: <b>{pot['time']:.3f} с</b> "
+                          f"(−{gain:.3f} с к лучшему) — если проехать каждый из 10 "
+                          f"участков так, как твой лучший заход на нём.</p>")
+    except Exception:
+        pass
+
     # эталон топа по модели трассы (кольца — за круг)
     try:
         from tracklib import TrackDB

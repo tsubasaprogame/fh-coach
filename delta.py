@@ -106,6 +106,41 @@ def top_losses(sectors: list[dict], k: int = 3) -> list[dict]:
     return [s for s in bad if s["lost"] > 0.02][:k]
 
 
+def sector_durations(lap_frames: list[dict], n: int = 10) -> list[float]:
+    """Времена n микросекторов круга (равные доли дистанции этого круга)."""
+    ref = build_reference(lap_frames)
+    if ref["lap_dist"] <= 0:
+        return []
+    step = ref["lap_dist"] / n
+    out, prev_t = [], 0.0
+    for i in range(n):
+        t1 = time_at(ref, step * (i + 1))
+        out.append(round(t1 - prev_t, 3))
+        prev_t = t1
+    return out
+
+
+def potential_time(laps_frames: list[list[dict]], n: int = 10) -> dict | None:
+    """Потенциальное время: сумма ЛУЧШИХ времён каждого микросектора
+    среди всех переданных кругов (как если бы весь круг ехал так же хорошо,
+    как лучший заход на каждом участке).
+
+    Возвращает {"time": сумма, "sectors": [лучшее время сектора...],
+    "best_laps": [индекс круга, давшего лучший сектор]}, или None.
+    """
+    per_lap = [sector_durations(l, n) for l in laps_frames]
+    per_lap = [s for s in per_lap if len(s) == n]
+    if not per_lap:
+        return None
+    best_sectors, best_laps = [], []
+    for i in range(n):
+        bi = min(range(len(per_lap)), key=lambda j: per_lap[j][i])
+        best_sectors.append(per_lap[bi][i])
+        best_laps.append(bi)
+    return {"time": round(sum(best_sectors), 3),
+            "sectors": best_sectors, "best_laps": best_laps}
+
+
 def brake_markers(ref: dict, thr_drop_ms: float = 3.0) -> list[float]:
     """Дистанции начала торможений референса (для маркеров на карте)."""
     out = []

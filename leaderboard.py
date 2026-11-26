@@ -44,6 +44,7 @@ def _from_ghosts() -> list[dict]:
             "cond": (g.get("conditions") or {}).get("tag", ""),
             "date": g.get("created", ""),
             "source": "призрак",
+            "potential": None,
         })
     return rows
 
@@ -64,6 +65,14 @@ def _from_sessions(db: TrackDB) -> list[dict]:
             clean = [l for l in whole if not is_dirty(l, ref)["dirty"]] or whole
             best = min(clean, key=lambda l: analyze_lap(l, l[0]["lap"]).time_s or 1e9)
             a = analyze_lap(best, best[0]["lap"])
+            # потенциал: сборка лучших микросекторов всех чистых кругов сессии
+            pot_t = None
+            try:
+                from delta import potential_time
+                pot = potential_time(clean)
+                pot_t = pot["time"] if pot else None
+            except Exception:
+                pass
             car = frames[-1].get("car") or {}
             rows.append({
                 "track": track,
@@ -80,6 +89,7 @@ def _from_sessions(db: TrackDB) -> list[dict]:
                                           os.path.basename(f)[17:19],
                                           os.path.basename(f)[19:21]),
                 "source": "сессия",
+                "potential": pot_t,
             })
         except Exception:
             continue
@@ -126,8 +136,16 @@ def render(out_path: str | None = None) -> str:
                 f"<td>{r['driver']}</td>"
                 f"<td>{r['cond']}</td><td>{r['date']}</td>"
                 f"<td>{r['source']}</td></tr>")
+        pot_rows = [r for r in rows if r.get("potential")]
+        pot_html = ""
+        if pot_rows:
+            bp = min(pot_rows, key=lambda r: r["potential"])
+            pot_html = (f"<p class='meta'>💎 Потенциальное время: "
+                        f"<b>{bp['potential']:.3f} с</b> ({bp['car']}) — сборка "
+                        f"лучших секторов из всех чистых кругов.</p>")
         blocks.append(
             f"<h2>{track} <span class='meta'>— рекорд: {best_abs:.3f} с</span></h2>"
+            f"{pot_html}"
             f"<table><tr><th>Время</th><th>Отст.</th><th>Класс</th><th>Машина</th>"
             f"<th>PI</th><th>Пилот</th>"
             f"<th>Условия</th><th>Дата</th><th>Источник</th></tr>{''.join(trs)}</table>")

@@ -367,6 +367,17 @@ class Autopilot:
         report_mod.render(log_path, out_html, device=device, mode=mode)
         print(f"[autopilot] кругов: {cons.get('laps')}, лучший {cons.get('best')} с, "
               f"разброс {cons.get('spread')} с, Δ к эталону {delta_total:+.3f} с")
+        try:  # потенциальное время: сборка лучших микросекторов всех чистых кругов
+            from delta import potential_time
+            clean_laps = [laps[i] for i in pool
+                          if not dirty[i]["dirty"]] if any(
+                              not dirty[i]["dirty"] for i in pool) else [laps[i] for i in pool]
+            pot = potential_time(clean_laps)
+            if pot and cons.get("best"):
+                print(f"[autopilot] 💎 потенциальное время: {pot['time']:.3f} с "
+                      f"(−{cons['best'] - pot['time']:.3f} с к лучшему)")
+        except Exception:
+            pass
         print(f"[autopilot] отчёт: {out_html}")
         try:  # лидерборд машины × трассы
             import leaderboard
