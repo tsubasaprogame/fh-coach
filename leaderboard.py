@@ -106,6 +106,36 @@ def collect() -> dict[str, list[dict]]:
     return dict(sorted(tracks.items()))
 
 
+def _sprint_block() -> str:
+    """Таблица спринтов A→B из routes.json: лучшее время, машина, проезды."""
+    try:
+        import routelib
+        routes = routelib.load()
+    except Exception:
+        return ""
+    rows = [r for r in routes.values() if r.get("best_time")]
+    if not rows:
+        return ""
+    rows.sort(key=lambda r: r.get("name", ""))
+    trs = []
+    for r in rows:
+        car = r.get("car") or {}
+        name = display_name(car) if car.get("ordinal") is not None else "?"
+        cls = CLASSES.get(car.get("class"), "?")
+        km = (r.get("distance_m") or 0) / 1000.0
+        avg = (r["distance_m"] / r["best_time"] * 3.6) if km else 0
+        trs.append(f"<tr><td>{r.get('name', '?')}</td>"
+                   f"<td><b>{r['best_time']:.3f} с</b></td>"
+                   f"<td>{km:.1f} км</td><td>{avg:.0f} км/ч</td>"
+                   f"<td>{name}</td><td>{cls}</td><td>{r.get('pi') or car.get('pi') or '—'}</td>"
+                   f"<td>{r.get('runs', 1)}</td></tr>")
+    return ("<h2>🏁 Спринты A→B <span class='meta'>— лучший проезд "
+            "каждого маршрута</span></h2>"
+            "<table><tr><th>Маршрут</th><th>Лучшее время</th><th>Длина</th>"
+            "<th>Средняя V</th><th>Машина</th><th>Класс</th><th>PI</th>"
+            "<th>Проездов</th></tr>" + "".join(trs) + "</table>")
+
+
 def render(out_path: str | None = None) -> str:
     tracks = collect()
     out_path = out_path or os.path.join(HERE, "reports", "leaderboard.html")
@@ -170,6 +200,7 @@ tr.hidden{{display:none}}
 лучший в классе.</p>
 <p id='filters'>Класс: {btns}</p>
 {''.join(blocks) or '<p>Пока нет данных — проедь пару сессий.</p>'}
+{_sprint_block()}
 <script>
 document.getElementById('filters').addEventListener('click', e => {{
   const b = e.target.closest('button.flt'); if (!b) return;
